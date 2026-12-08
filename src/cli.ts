@@ -10,6 +10,12 @@ import { editionFor, payloadEvidence, sourceRange, timeline } from './view/audit
 import { parseCursor, scanFile } from './replay/checkpoint.js';
 import { json, readObject, writeExclusive, writeJson } from './replay/output.js';
 import { encodeEvents, validateChunkSize } from './run/encode.js';
+import { BatchReader } from './delivery/source.js';
+import { DeliveryCoordinator, parseCheckpoint, type RelayCheckpoint } from './delivery/coordinator.js';
+import { parseAck, readRelayConfig, RelayRunner } from './delivery/relay.js';
+import { RelayInbox } from './delivery/sink.js';
+import { open } from 'node:fs/promises';
+import { constants } from 'node:fs';
 
 const commands = {
   inspect: ['file','chunk','salvage','cursor','save'],
@@ -27,6 +33,8 @@ const commands = {
   verify: ['file','proof','chunk'],
   diagnose: ['file','chunks','layout'],
   receipts: ['file','after','limit','district','outcome','chunk'],
+  relay: ['file','config','chunk','checkpoint','save','acks','reject','withdraw'],
+  inbox: ['file','config','chunk','checkpoint'],
 } as const;
 
 type Command = keyof typeof commands;
@@ -66,6 +74,93 @@ function boolean(value: string): boolean {
   return value === 'yes';
 }
 
+/** 以固定宽度惰性切分文件，交给拉取式批次读取器按需消费（窗口满时不会继续读盘）。 */
+async function* fileChunks(path: string, chunk: number): AsyncGenerator<Buffer> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const buffer = Buffer.alloc(chunk);
+    let position = 0;
+    while (true) {
+      const { bytesRead } = await handle.read(buffer, 0, chunk, position);
+      if (!bytesRead) break;
+      position += bytesRead;
+      yield buffer.subarray(0, bytesRead);
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+async function loadCheckpoint(options: Options): Promise<RelayCheckpoint | undefined> {
+  if (!options.has('checkpoint')) return undefined;
+  return parseCheckpoint(await readObject(options.get('checkpoint'), 16 * 1024 * 1024));
+}
+
+async function runRelay(file: string, options: Options, chunk: number) {
+  const config = readRelayConfig(await readObject(options.get('config'), 262_144));
+  const checkpoint = await loadCheckpoint(options);
+  const runner = new RelayRunner(new BatchReader(fileChunks(file, chunk)), config, checkpoint);
+  if (checkpoint) await runner.resume(checkpoint);
+  let report = await runner.pump();
+
+  if (options.has('withdraw') && boolean(options.get('withdraw'))) {
+    report = await runner.disconnect();
+  }
+  if (options.has('reject')) {
+    for (const text of options.get('reject').split(',').filter(Boolean)) {
+      report = runner.reject(integer(Number(text), 'reject', 0, 1, Number.MAX_SAFE_INTEGER));
+    }
+  }
+  if (options.has('acks')) {
+    const raw = await readObject(options.get('acks'), 16 * 1024 * 1024);
+    demand(Array.isArray(raw), 'acks', 0, '确认回执需要数组');
+    const acks = raw.map(parseAck);
+    report = runner.acceptAcks(acks);
+    // 回填确认释放窗口后自动继续读取与投递。
+    report = await runner.pump();
+  }
+
+  const snapshot = runner.checkpoint();
+  if (options.has('save')) await writeJson(options.get('save'), snapshot);
+  return {
+    ...report,
+    checkpoint: snapshot,
+    chain: runner.chain,
+    table: runner.deliveries().map(entry => ({
+      sequence: entry.sequence, batch: entry.batch, outcome: entry.outcome, edition: entry.edition,
+      digest: entry.digest, attempts: entry.attempts, stage: entry.stage, held: entry.held,
+      deliveredEdition: entry.deliveredEdition, byteRange: entry.byteRange,
+    })),
+  };
+}
+
+async function runInbox(file: string, options: Options, chunk: number) {
+  const config = readRelayConfig(await readObject(options.get('config'), 262_144));
+  const checkpoint = await loadCheckpoint(options);
+  // 仅重放源并核对检查点前缀，演示恢复时不重复投递已确认版本。
+  const reader = new BatchReader(fileChunks(file, chunk));
+  let restored: DeliveryCoordinator | undefined;
+  if (checkpoint) {
+    restored = DeliveryCoordinator.restore(checkpoint);
+    await reader.skipTo({
+      position: checkpoint.readPosition,
+      sequence: checkpoint.formed,
+      batches: checkpoint.entries.map(entry => ({ batch: entry.batch, digest: entry.digest })),
+    });
+  }
+  const inbox = new RelayInbox(config.window);
+  return {
+    capacity: inbox.capacity,
+    resumedFrom: checkpoint?.readPosition ?? 0,
+    resumedBatches: checkpoint?.formed ?? 0,
+    acknowledged: restored?.acknowledged ?? 0,
+    inFlight: restored?.inFlight ?? 0,
+    sourcePosition: reader.position,
+    atBoundary: reader.atBoundary(),
+    chain: checkpoint?.chain ?? '0'.repeat(64),
+  };
+}
+
 async function compare(path: string, first: number, second: number) {
   const a = await scanFile(path, { chunk: first, salvage: true });
   const b = await scanFile(path, { chunk: second, salvage: true });
@@ -95,6 +190,8 @@ async function execute(command: Command, options: Options): Promise<unknown> {
   if (command === 'compare') return compare(file,validateChunkSize(options.get('first','1')),validateChunkSize(options.get('second','4096')));
   const chunk = validateChunkSize(options.get('chunk','4096'));
   if (command === 'inspect') return inspect(file,options,chunk);
+  if (command === 'relay') return runRelay(file,options,chunk);
+  if (command === 'inbox') return runInbox(file,options,chunk);
   if (command === 'parts') {
     const manifest = readManifest(await readObject(file,262_144));
     const {name,slices,ledger} = await inspectParts(file,manifest,chunk);
